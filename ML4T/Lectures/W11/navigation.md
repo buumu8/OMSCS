@@ -1,0 +1,29 @@
+# Navigation Project
+- num_states = 100
+- q table = 2d array of floats
+- alpha is the learning rate (how much do you trust new information)
+    - usually 0.2
+- gamma is what the value of future
+    - usually 0.9
+    - future reward always 90% of reward now
+- a robot get negative reward each steps
+- when a robot hit the goal, it gets reward + 1
+- rar: random action rate
+    - indicate probability range 0 and 1
+    - if you have a perfect policy, rar will become 0
+- radr: random action decay rate
+    - rar = rar * radr
+    - means it shrink a little bit each step
+- dyna: normally set to zero
+- query(s_prime,r)
+    - s_prime is the new state
+    - <s, a, s_prime, r>
+- querysetstate(s)
+    - this is the state you were in , remember it don't worry about other
+- worlds
+    - 0: empty space no penalty
+    - 1: theres an obstacle
+    - 2: initial position
+    - 3: goal
+    - 5: quicksand: a reward of negative 100 (penalty)
+- the learner doesn't know R and T
