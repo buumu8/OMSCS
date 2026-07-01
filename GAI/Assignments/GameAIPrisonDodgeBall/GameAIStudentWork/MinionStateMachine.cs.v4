@@ -1,0 +1,1193 @@
+﻿// compile_check
+// Remove the line above if you are submitting to GradeScope for a grade. But leave it if you only want to check
+// that your code compiles and the autograder can access your public methods.
+
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.AI;
+
+using GameAI;
+using MinionFSMData = GameAIStudent.BaseMinionStateMachine.MinionFSMData;
+
+
+namespace GameAIStudent
+{
+
+    [DefaultExecutionOrder(100)]
+    [RequireComponent(typeof(MinionScript))]
+    public class MinionStateMachine : BaseMinionStateMachine
+    {
+        public const string StudentName = "Jettapol Tuetrakul";
+
+        protected override string StudentNameText => StudentName;
+
+        public const string GlobalTransitionStateName = "GlobalTransition";
+        public const string CollectBallStateName = "CollectBall";
+        public const string GoToThrowSpotStateName = "GoToThrowBall";
+        public const string ThrowBallStateName = "ThrowBall";
+        public const string DefensiveDemoStateName = "Defensive";
+        public const string GoToPrisonStateName = "GoToPrison";
+        public const string LeavePrisonStateName = "LeavePrison";
+        public const string GoHomeStateName = "GoHome";
+        public const string RescueStateName = "Rescue";
+        public const string RestStateName = "Rest";
+
+        public class BallClaim
+        {
+            public int OwnerIndex;
+            public float LastUpdate;
+            public float DistanceToBall;
+
+            public BallClaim(int ownerIndex, float distanceToBall)
+            {
+                OwnerIndex = ownerIndex;
+                LastUpdate = Time.timeSinceLevelLoad;
+                DistanceToBall = distanceToBall;
+            }
+        }
+
+        // For throws...
+        public static float MaxAllowedThrowPositionError = (0.25f + 0.5f) * 0.99f;
+
+        // Example of extending TeamShare with custom data ("blackboard" style).
+        // Add your own fields/methods here. In states, access it via GetTeamShare<ExampleTeamShare>().
+        class MyTeamShare : TeamShare
+        {
+            // Example data: a label and a timestamp of when the share was created.
+            public string TeamLabel { get; private set; }
+            public float CreatedAtTime { get; private set; }
+
+            public Dictionary<int, BallClaim> ballClaims = new Dictionary<int, BallClaim>();
+
+            public MyTeamShare(PrisonDodgeballManager.Team team, int teamSize, int numBalls)
+                : base(team, teamSize, numBalls)
+            {
+                TeamLabel = $"Team {team} Share";
+                CreatedAtTime = Time.timeSinceLevelLoad;
+            }
+
+            public bool TryClaimBall(int ballIndex, int minionIndex, float distanceToBall)
+            {
+                if (ballIndex < 0 || minionIndex < 0)
+                    return false;
+
+                if (ballClaims.TryGetValue(ballIndex, out BallClaim claim))
+                {
+                    // Same owner -> refresh distance
+                    if (claim.OwnerIndex == minionIndex)
+                    {
+                        claim.DistanceToBall = distanceToBall;
+                        claim.LastUpdate = Time.timeSinceLevelLoad;
+                        ballClaims[ballIndex] = claim;
+                        return true;
+                    }
+
+                    // Take over if much closer
+                    if (distanceToBall + 1.5f < claim.DistanceToBall)
+                    {
+                        ballClaims[ballIndex] =
+                            new BallClaim(minionIndex, distanceToBall)
+                            {
+                                LastUpdate = Time.timeSinceLevelLoad
+                            };
+
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                ballClaims[ballIndex] =
+                    new BallClaim(minionIndex, distanceToBall)
+                    {
+                        LastUpdate = Time.timeSinceLevelLoad
+                    };
+
+                return true;
+            }
+
+            public void ReleaseBallClaim(int ballIndex, int minionIndex)
+            {
+                if (minionIndex < 0 || ballIndex < 0) return;
+
+                if (ballClaims.TryGetValue(ballIndex, out BallClaim claim))
+                {
+                    if (claim.OwnerIndex == minionIndex)
+                    {
+                        ballClaims.Remove(ballIndex);
+                    }
+                }
+
+                PrintClaimsStatus();
+            }
+
+            public bool IsBallClaimedBySomeoneElse(int ballIndex, int minionIndex)
+            {
+                if (!ballClaims.TryGetValue(ballIndex, out BallClaim claim))
+                    return false;
+
+                // Claim expired
+                if (Time.timeSinceLevelLoad - claim.LastUpdate > 2f)
+                {
+                    ballClaims.Remove(ballIndex);
+                    return false;
+                }
+
+                return claim.OwnerIndex != minionIndex;
+            }
+
+            public bool IsThisBallMine(int ballIndex, int minionIndex)
+            {
+                if (minionIndex < 0 || ballIndex < 0) return false;
+
+                return ballClaims[ballIndex].OwnerIndex == minionIndex;
+            }
+
+            private void PrintClaimsStatus()
+            {
+                System.Text.StringBuilder sb = new System.Text.StringBuilder("=== Current Ball Claims ===\n");
+                foreach (var kvp in ballClaims)
+                {
+                    sb.AppendLine($"Ball [{kvp.Key}] is claimed by Minion [{kvp.Value.OwnerIndex}] (Dist: {kvp.Value.DistanceToBall})");
+                }
+                if (ballClaims.Count == 0) sb.AppendLine("No active claims.");
+
+                Debug.Log(sb.ToString());
+            }
+
+            public void ReleaseAllClaimsByMinion(int minionIndex)
+            {
+                if (minionIndex < 0) return;
+
+                // Find any ball index claimed by this minion
+                List<int> keysToRemove = new List<int>();
+                foreach (var kvp in ballClaims)
+                {
+                    if (kvp.Value.OwnerIndex == minionIndex)
+                    {
+                        keysToRemove.Add(kvp.Key);
+                    }
+                }
+
+                // Wipe them out
+                foreach (int ballIndex in keysToRemove)
+                {
+                    ballClaims.Remove(ballIndex);
+                }
+
+                if (keysToRemove.Count > 0)
+                {
+                    PrintClaimsStatus();
+                }
+            }
+
+            public void CleanupClaims()
+            {
+                List<int> remove = new List<int>();
+
+                foreach (var kv in ballClaims)
+                {
+                    if (Time.timeSinceLevelLoad - kv.Value.LastUpdate > 2f)
+                        remove.Add(kv.Key);
+                }
+
+                foreach (int b in remove)
+                    ballClaims.Remove(b);
+            }
+        }
+
+        // Override this method to provide your own TeamShare subtype with extra data.
+        protected override TeamShare CreateTeamShare(PrisonDodgeballManager.Team team, int teamSize, int numBalls)
+        {
+            return new MyTeamShare(team, teamSize, numBalls);
+        }
+
+        // Example of extending the base state types for shared helpers.
+        // Add common state utilities here and inherit from MinionStateCommon below.
+        abstract class MinionStateCommon : MinionState
+        {
+            // Example helper for accessing custom TeamShare data in any state.
+            protected MyTeamShare Shared => GetTeamShare<MyTeamShare>();
+        }
+
+        // Generic variants so parameterized states can share helpers too.
+        abstract class MinionStateCommon<S0> : MinionState<S0>
+        {
+            protected MyTeamShare Shared => GetTeamShare<MyTeamShare>();
+        }
+
+        abstract class MinionStateCommon<S0, S1> : MinionState<S0, S1>
+        {
+            protected MyTeamShare Shared => GetTeamShare<MyTeamShare>();
+        }
+
+        // Go get a ball!
+        class CollectBallState : MinionStateCommon
+        {
+            public override string Name => CollectBallStateName;
+
+            bool hasDestBall = false;
+            PrisonDodgeballManager.DodgeballInfo destBall;
+            float distanceToBall = 0f;
+
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+
+            }
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                if(Shared != null && FindClosestUnclaimedDodgeball(out destBall, out distanceToBall))
+                {
+                    if (Shared.TryClaimBall(destBall.Index, Minion.SpawnIndex, distanceToBall))
+                    {
+                        hasDestBall = true;
+                        Minion.GoTo(destBall.Pos);
+                    }
+                }
+
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+                base.Exit(globalTransition);
+
+                if (hasDestBall && Shared != null && !Minion.HasBall)
+                {
+                    Shared.ReleaseBallClaim(destBall.Index, Minion.SpawnIndex);
+                }
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                // could pick up a ball accidentally before getting to desired ball
+                if (Minion.HasBall)
+                {
+                    int actualHeldIndex = -1;
+                    var dbInfoList = TeamData?.DBInfo;
+
+                    if (dbInfoList != null)
+                    {
+                        for (int i = 0; i < dbInfoList.Length; i++)
+                        {
+                            // Match via physical proximity to the minion
+                            if (dbInfoList[i].IsHeld && Vector3.Distance(dbInfoList[i].Pos, Minion.transform.position) < 1.5f)
+                            {
+                                actualHeldIndex = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    // If we couldn't resolve the index for some frame-perfect physics reason, fallback safely to destBall
+                    if (actualHeldIndex == -1 && hasDestBall)
+                    {
+                        actualHeldIndex = destBall.Index;
+                    }
+
+                    if (actualHeldIndex != -1)
+                    {
+                        // Release the old intended chase ball since we aren't chasing it anymore
+                        if (hasDestBall && destBall.Index != actualHeldIndex && Shared != null)
+                        {
+                            Shared.ReleaseBallClaim(destBall.Index, Minion.SpawnIndex);
+                        }
+
+                        // Lock down the claim on the ball we are ACTUALLY holding
+                        if (Shared != null)
+                        {
+                            Shared.TryClaimBall(actualHeldIndex, Minion.SpawnIndex, 0f);
+                        }
+
+                        return ParentFSM.CreateStateTransition<int>(GoToThrowSpotStateName, actualHeldIndex, true);
+                    }
+                }
+
+                var dbInfo = TeamData.DBInfo;
+
+                int minionIndex = Minion.SpawnIndex;
+
+                if (dbInfo == null)
+                    return null;
+
+                if (hasDestBall)
+                {
+                    destBall = dbInfo[destBall.Index];
+
+                    if (destBall.IsHeld || destBall.State != PrisonDodgeballManager.DodgeballState.Neutral || !destBall.Reachable)
+                    {
+                        hasDestBall = false;
+                    }
+
+                }
+
+                if (!hasDestBall && Shared != null)
+                {
+                    if (FindClosestUnclaimedDodgeball(out var better, out var dist))
+                    {
+                        if (!hasDestBall || dist < distanceToBall - 2f)
+                        {
+                            if (hasDestBall)
+                                Shared.ReleaseBallClaim(destBall.Index, Minion.SpawnIndex);
+
+                            destBall = better;
+                            distanceToBall = dist;
+
+                            Shared.TryClaimBall( better.Index, Minion.SpawnIndex,  dist);
+
+                            hasDestBall = true;
+                        }
+                    }
+                }
+
+                Debug.Log(Shared.ballClaims.Count);
+
+                if (hasDestBall)
+                {
+                    // The ball might be moving, so keep updating. GoTo() is smart enough
+                    // to not keep performing full A* if it doesn't need to, so safe to call often.
+                    Minion.GoTo(destBall.NavMeshPos);
+                }
+                else
+                {
+                    // No ball, so focus on defense
+                    return ParentFSM.CreateStateTransition(DefensiveDemoStateName);
+                }
+
+                return null;
+            }
+
+            // Based on BaseMinionStateMachine's FindClosestAvailableDodgeball
+            private bool FindClosestUnclaimedDodgeball(
+                out PrisonDodgeballManager.DodgeballInfo dodgeballInfo, out float distanceToBall)
+            {
+
+                var dist = float.MaxValue;
+                bool found = false;
+
+                dodgeballInfo = default;
+                distanceToBall = 0f;
+
+                if (TeamData == null)
+                    return false;
+
+                var dbInfo = TeamData.DBInfo;
+
+                if (dbInfo == null)
+                    return false;
+
+                foreach (var db in dbInfo)
+                {
+                    int ballIndex = db.Index;
+                    int minionIndex = Minion.SpawnIndex;
+
+                    if (Shared != null && Shared.IsBallClaimedBySomeoneElse(ballIndex, minionIndex)) 
+                    {
+                        continue;
+                    }
+
+                    if (!db.IsHeld && db.State == PrisonDodgeballManager.DodgeballState.Neutral && db.Reachable)
+                    {
+                        var d = Vector3.Distance(db.Pos, Minion.transform.position);
+
+                        if (d < dist)
+                        {
+                            found = true;
+                            dist = d;
+                            distanceToBall = dist;
+                            dodgeballInfo = db;
+                        }
+
+                    }
+                }
+
+                return found;
+            }
+        }
+
+
+        // This state gets the minion close to the enemy for a throw (or a rescue of a buddy)
+        class GoToThrowSpotState : MinionStateCommon<int>
+        {
+            public override string Name => GoToThrowSpotStateName;
+
+            private int targetBallIndex = -1;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+            public override void Enter(int ballIndex)
+            {
+                base.Enter(ballIndex);
+                this.targetBallIndex = ballIndex;
+                Vector3 offset = new Vector3(Random.Range(-3f, 3f),0f,Random.Range(-2f, 2f));
+
+                Minion.GoTo(Mgr.TeamAdvance(Team).position + offset);
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                // just in case something bad happened
+                if (!Minion.HasBall)
+                {
+                    return ParentFSM.CreateStateTransition(CollectBallStateName);
+                }
+
+                if (Minion.ReachedTarget())
+                {
+                    bool shouldPrioritizeRescue = false;
+
+                    
+
+                    if (TeamData != null)
+                    {
+                        int totalTeamCount = TeamData.TeamSize;
+                        int prisonerCount = 0;
+
+                        foreach (var player in TeamData.TeamMates)
+                        {
+                            if (player.IsPrisoner) prisonerCount++;
+                        }
+
+                        float rescueScore = prisonerCount * 4f;
+
+                        if (Minion.HasBall)
+                            rescueScore += 2f;
+
+                        if (rescueScore >= 6f)
+                            shouldPrioritizeRescue = true;
+                    }
+
+                    // 2. Evaluate transitions based on your new tactical priority rule
+                    if (shouldPrioritizeRescue && FindRescuableTeammate(out var m))
+                    {
+                        return ParentFSM.CreateStateTransition<MinionScript, int>(RescueStateName, m, targetBallIndex, true);
+                    }
+                    else
+                        return ParentFSM.CreateStateTransition<int>(ThrowBallStateName, targetBallIndex, true);
+                }
+
+                return null;
+            }
+        }
+
+
+        // Rescue a buddy
+        class RescueState : MinionStateCommon<MinionScript,int>
+        {
+            public override string Name => RescueStateName;
+
+            MinionScript buddy;
+            private int targetBallIndex = -1;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+            public override void Enter(MinionScript m, int ballIndex)
+            {
+                base.Enter(m,ballIndex);
+
+                buddy = m;
+                this.targetBallIndex = ballIndex;
+                Minion.FaceTowards(buddy.transform.position);
+
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+                base.Exit(globalTransition);
+
+                if (Shared != null && !Minion.HasBall)
+                {
+                    Shared.ReleaseBallClaim(targetBallIndex, Minion.SpawnIndex);
+                }
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                // just in case something bad happened
+                if (!Minion.HasBall)
+                {
+                    return ParentFSM.CreateStateTransition(CollectBallStateName);
+                }
+
+                if (buddy == null || !buddy.CanBeRescued)
+                {
+
+                    if (!FindRescuableTeammate(out buddy))
+                    {
+                        buddy = null;
+                    }
+
+                }
+
+                // Nothing to do without buddy in prison...
+                if (buddy == null)
+                    // we should have a ball still...
+                    return ParentFSM.CreateStateTransition<int>(ThrowBallStateName, targetBallIndex, true);
+
+
+                var canThrow = ThrowMethods.PredictThrow(Minion.HeldBallPosition, Minion.ThrowSpeed, Physics.gravity, buddy.transform.position,
+                        buddy.Velocity, buddy.transform.forward, MaxAllowedThrowPositionError,
+                        out var univVDir, out var speedScalar, out var interceptT, out var altT);
+
+
+                var intercept = Minion.HeldBallPosition + univVDir * speedScalar * interceptT;
+                Minion.FaceTowardsForThrow(intercept);
+
+                if (canThrow)
+                {
+                    var speedNorm = speedScalar / Minion.ThrowSpeed;
+
+                    if (Minion.ThrowBall(univVDir, speedNorm))
+                    {
+                        if (Shared != null)
+                        {
+                            Shared.ReleaseBallClaim(targetBallIndex, Minion.SpawnIndex);
+                        }
+                        return ParentFSM.CreateStateTransition(CollectBallStateName);
+                    }
+                }
+
+                return null;
+            }
+        }
+
+
+        // Throw the ball at the enemy
+        class ThrowBallState : MinionStateCommon<int>
+        {
+            public override string Name => ThrowBallStateName;
+
+            int opponentIndex = -1;
+            PrisonDodgeballManager.OpponentInfo opponentInfo;
+            bool hasOpponent = false;
+
+            private int targetBallIndex = -1;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            public override void Enter(int ballIndex)
+            {
+                base.Enter(ballIndex);
+                this.targetBallIndex = ballIndex;
+
+                if (FindBestOpponent(out opponentIndex, out opponentInfo))
+                {
+                    Minion.FaceTowards(opponentInfo.Pos);
+                }
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+                base.Exit(globalTransition);
+
+                if (Shared != null && !Minion.HasBall)
+                {
+                    Shared.ReleaseBallClaim(targetBallIndex, Minion.SpawnIndex);
+                }
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+                // just in case something bad happened
+                if (!Minion.HasBall)
+                {
+                    return ParentFSM.CreateStateTransition(CollectBallStateName);
+                }
+
+                // Check if opponent still valid
+                if (
+                    !(hasOpponent = Mgr.GetOpponentInfo(Team, opponentIndex, out opponentInfo)) ||
+                    opponentInfo.IsPrisoner || opponentInfo.IsFreedPrisoner)
+                {
+
+                    if (FindBestOpponent(out opponentIndex, out opponentInfo))
+                    {
+                        hasOpponent = true;
+                        Minion.FaceTowards(opponentInfo.Pos);
+                    }
+                    else
+                    {
+                        hasOpponent = false;
+                    }
+                }
+
+                // Nothing to do without opponent...
+                if (!hasOpponent)
+                    return ParentFSM.CreateStateTransition(DefensiveDemoStateName);
+
+
+                int navmask = NavMesh.AllAreas;
+
+
+                if (!Mgr.ThrowTestEnabled || Mgr.ThrowTestRestrictTargetToSideEnabled)
+                {
+                    int oppTeamNavMask = 0;
+
+                    if (Minion.Team == PrisonDodgeballManager.Team.TeamA)
+                        oppTeamNavMask = Mgr.TeamBNavMeshAreaIndex;
+                    else
+                        oppTeamNavMask = Mgr.TeamANavMeshAreaIndex;
+
+                    navmask = (1 << Mgr.NeutralNavMeshAreaIndex) | (1 << oppTeamNavMask) |
+                                    (1 << Mgr.WalkableNavMeshAreaIndex);
+
+                }
+
+
+                var selection = ShotSelection.SelectThrow(Minion, opponentInfo, navmask, MaxAllowedThrowPositionError, Time.deltaTime, out var projectileDir, out var projectileSpeed, out var interceptT, out var interceptPos);
+
+                if (selection == ShotSelection.SelectThrowReturn.DoThrow)
+                {
+                    var speedFactor = Mathf.Min(1f, projectileSpeed / Minion.ThrowSpeed);
+                    var throwRes = Minion.ThrowBall(projectileDir, speedFactor);
+
+                    if (throwRes)
+                    {
+                        Minion.FaceTowardsForThrow(interceptPos);
+
+                        if (Shared != null)
+                        {
+                            Shared.ReleaseBallClaim(targetBallIndex, Minion.SpawnIndex);
+                        }
+
+                        return ParentFSM.CreateStateTransition(CollectBallStateName);
+                    }
+                    else
+                    {
+                        //Debug.Log("COULDN'T THROW!");
+                    }
+                }
+
+                Vector3 intercept;
+                if (selection == ShotSelection.SelectThrowReturn.NoThrowTargettingFailed)
+                    intercept = opponentInfo.Pos;
+                else
+                    intercept = interceptPos;
+
+                Minion.FaceTowardsForThrow(intercept);
+
+
+                return null;
+            }
+
+            private bool FindBestOpponent(out int opponentIndex, out PrisonDodgeballManager.OpponentInfo opponentInfo)
+            {
+                opponentIndex = -1;
+                opponentInfo = default;
+
+                float bestScore = float.MaxValue;
+
+                for (int i = 0; i < Mgr.TeamSize; i++)
+                {
+                    PrisonDodgeballManager.OpponentInfo opp;
+
+                    if (!Mgr.GetOpponentInfo(Team, i, out opp))
+                        continue;
+
+                    if (opp.IsPrisoner || opp.IsFreedPrisoner)
+                        continue;
+
+                    float score = 0f;
+
+                    score += Vector3.Distance(Minion.transform.position, opp.Pos);
+
+                    score += opp.Vel.magnitude * 2f;
+
+                    // If OpponentInfo has HasBall, keep this.
+                    // Otherwise remove it.
+                    // if (opp.HasBall)
+                    //     score -= 5f;
+
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        opponentIndex = i;
+                        opponentInfo = opp;
+                    }
+                }
+
+                return opponentIndex != -1;
+            }
+        }
+
+
+        // A not very effective defensive strategy. Mainly a demonstration of calling
+        // Minion.Evade()
+        class DefensiveState : MinionStateCommon
+        {
+            public override string Name => DefensiveDemoStateName;
+
+            float lastEvade;
+            float evadeWaitTimeSec;
+            bool doPause = false;
+            float pauseStart;
+            float pauseDuration;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            private void RandomGoTo()
+            {
+                Vector3 home = Mgr.TeamHome(Team).position;
+
+                Vector3 formation =
+                    home +
+                    new Vector3(
+                        (Minion.SpawnIndex % 3 - 1) * 3f,
+                        0f,
+                        (Minion.SpawnIndex / 3) * 2f);
+
+                Vector3 patrol =
+                    Random.insideUnitSphere * 2f;
+                patrol.y = 0f;
+
+                Minion.GoTo(formation + patrol);
+            }
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                RandomGoTo();
+
+                lastEvade = Time.timeSinceLevelLoad;
+
+                evadeWaitTimeSec = 2f * Minion.EvadeCoolDownTimeSec + 0.1f;
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+                base.Exit(globalTransition);
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                if (Minion.HasBall)
+                {
+                    int heldBallIndex = -1;
+                    var dbInfo = TeamData.DBInfo;
+
+                    if (dbInfo != null)
+                    {
+                        for (int i = 0; i < dbInfo.Length; i++)
+                        {
+                            // Find the ball that is held and belongs to our team/minion position
+                            if (dbInfo[i].IsHeld && dbInfo[i].State == PrisonDodgeballManager.DodgeballState.Team)
+                            {
+                                // Verify it's close to this specific minion's holding position
+                                if (Vector3.Distance(dbInfo[i].Pos, Minion.transform.position) < 1.5f)
+                                {
+                                    heldBallIndex = i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // If we successfully found the index, pass it safely to Strategy B
+                    if (heldBallIndex != -1)
+                    {
+                        // Make sure to claim it in the blackboard so our team knows we own it!
+                        if (Shared != null)
+                        {
+                            Shared.TryClaimBall(heldBallIndex, Minion.SpawnIndex, 0f);
+                        }
+
+                        return ParentFSM.CreateStateTransition<int>(GoToThrowSpotStateName, heldBallIndex, true);
+                    }
+                }
+
+                if (Shared != null && TeamData?.DBInfo != null)
+                {
+                    foreach (var db in TeamData.DBInfo)
+                    {
+                        // Verify the ball is live on the ground, reachable, and not claimed by an ally
+                        if (!db.IsHeld && db.State == PrisonDodgeballManager.DodgeballState.Neutral && db.Reachable)
+                        {
+                            if (!Shared.IsBallClaimedBySomeoneElse(db.Index, Minion.SpawnIndex))
+                            {
+                                // Found a valid ball that no one else is chasing! Let's go get it.
+                                return ParentFSM.CreateStateTransition(CollectBallStateName);
+                            }
+                        }
+                    }
+                }
+
+                if (doPause)
+                {
+                    Minion.FaceTowards(Mgr.TeamPrison(Team).position);
+
+                    if (Time.timeSinceLevelLoad - pauseStart >= pauseDuration)
+                    {
+                        doPause = false;
+                        RandomGoTo();
+                    }
+                }
+                else if (Minion.ReachedTarget())
+                {
+                    pauseStart = Time.timeSinceLevelLoad;
+                    doPause = true;
+                    pauseDuration = Random.value * 3f;
+                }
+
+                if (Time.timeSinceLevelLoad - lastEvade >= evadeWaitTimeSec)
+                {
+                    if (IsBallThreateningMe())
+                    {
+                        lastEvade = Time.timeSinceLevelLoad;
+
+                        // Pick a smart side-step or stop direction relative to the incoming path
+                        int r = Random.Range(0, 3);
+                        MinionScript.EvasionDirection ev = r == 0 ? MinionScript.EvasionDirection.Left :
+                                                           r == 1 ? MinionScript.EvasionDirection.Right :
+                                                                    MinionScript.EvasionDirection.Brake;
+
+                        Minion.Evade(ev, Random.Range(0.8f, 1.0f));
+                    }
+                }
+
+                return null;
+            }
+
+            private bool IsBallThreateningMe()
+            {
+                if (TeamData?.DBInfo == null) return false;
+
+                foreach (var db in TeamData.DBInfo)
+                {
+                    // 1. If a ball isn't held by anyone, check if it's moving fast
+                    if (!db.IsHeld && db.State == PrisonDodgeballManager.DodgeballState.Neutral)
+                    {
+                        // Calculate how fast the ball is traveling
+                        float ballSpeed = db.Vel.magnitude;
+
+                        // If it's moving faster than a slow roll (e.g., speed > 5)
+                        if (ballSpeed > 5f)
+                        {
+                            float distanceToBall = Vector3.Distance(Minion.transform.position, db.Pos);
+
+                            // 2. Is it heading generally toward our side or close enough to danger?
+                            // Dot product checks if the ball's velocity vector points toward the minion
+                            Vector3 dirToMe = (Minion.transform.position - db.Pos).normalized;
+                            float headingTowardMe = Vector3.Dot(db.Vel.normalized, dirToMe);
+
+                            // If it's close (within 10 units) and flying roughly in our direction (Dot > 0.5f)
+                            if (distanceToBall < 10f && headingTowardMe > 0.5f)
+                            {
+                                return true; // Incoming dynamic threat!
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
+
+        // Go directly to jail. Do not pass go. Do not collect $200 
+        class GoToPrisonState : MinionStateCommon
+        {
+            public override string Name => GoToPrisonStateName;
+
+            int waypointIndex = 0;
+
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                waypointIndex = 0;
+
+                Minion.GoTo(Mgr.TeamGutterEntranceLeft(Team).position);
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                if (!Minion.IsPrisoner)
+                {
+                    return ParentFSM.CreateStateTransition(LeavePrisonStateName);
+                }
+
+                if (Minion.ReachedTarget())
+                {
+                    if (waypointIndex == 0)
+                    {
+                        ++waypointIndex;
+                        Minion.GoTo(Mgr.TeamGutterEndLeft(Team).position);
+                    }
+                    else if (waypointIndex == 1)
+                    {
+                        ++waypointIndex;
+                        Minion.GoTo(Mgr.TeamPrison(Team).position);
+                    }
+                    else
+                    {
+                        Minion.FaceTowards(Mgr.TeamHome(Team).position);
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        // Free! 
+        class LeavePrisonState : MinionStateCommon
+        {
+            public override string Name => LeavePrisonStateName;
+
+            int waypointIndex = 0;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                waypointIndex = 0;
+
+                Minion.GoTo(Mgr.TeamGutterEndRight(Team).position);
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                if (Minion.ReachedTarget())
+                {
+                    if (waypointIndex == 0)
+                    {
+                        ++waypointIndex;
+                        Minion.GoTo(Mgr.TeamGutterEntranceRight(Team).position);
+                    }
+                    else
+                    {
+                        if (Minion.HasBall)
+                        {
+                            int heldBallIndex = -1;
+                            var dbInfo = TeamData.DBInfo;
+
+                            if (dbInfo != null)
+                            {
+                                for (int i = 0; i < dbInfo.Length; i++)
+                                {
+                                    // Find the ball that is held and belongs to our team/minion position
+                                    if (dbInfo[i].IsHeld && dbInfo[i].State == PrisonDodgeballManager.DodgeballState.Team)
+                                    {
+                                        // Verify it's close to this specific minion's holding position
+                                        if (Vector3.Distance(dbInfo[i].Pos, Minion.transform.position) < 1.5f)
+                                        {
+                                            heldBallIndex = i;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // If we successfully found the index, pass it safely to Strategy B
+                            if (heldBallIndex != -1)
+                            {
+                                // Make sure to claim it in the blackboard so our team knows we own it!
+                                if (Shared != null)
+                                {
+                                    Shared.TryClaimBall(heldBallIndex, Minion.SpawnIndex, 0f);
+                                }
+
+                                return ParentFSM.CreateStateTransition<int>(GoToThrowSpotStateName, heldBallIndex, true);
+                            }
+                        }
+                        else
+                            return ParentFSM.CreateStateTransition(GoHomeStateName);
+                    }
+                }
+
+                return null;
+            }
+        }
+
+
+        // Going home. Maybe after a jailbreak
+        class GoHomeState : MinionStateCommon
+        {
+            public override string Name => GoHomeStateName;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                if (!Minion.GoTo(Mgr.TeamHome(Team).position))
+                {
+                    Debug.LogWarning($"Could not find a way home! NavMesh Mask: {Minion.NavMeshMaskToString()}");
+                }
+            }
+
+            public override void Exit(bool globalTransition)
+            {
+
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                if (Minion.ReachedTarget())
+                {
+                    return ParentFSM.CreateStateTransition(CollectBallStateName);
+                }
+
+                return null;
+            }
+        }
+
+
+        class RestState : MinionStateCommon
+        {
+            public override string Name => RestStateName;
+
+            public override void Enter()
+            {
+                base.Enter();
+
+                if (!Minion.GoTo(Mgr.TeamHome(Team).position))
+                {
+                    Debug.LogWarning($"Could not find a way home! NavMesh Mask: {Minion.NavMeshMaskToString()}");
+                }
+            }
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+                return null;
+            }
+        }
+
+
+        // This is a special state that never exits. It coexists with the current state.
+        // It's always evaluated first. It's only job is supposed to identify global/wildcard
+        // transitions (it shouldn't do anything that modifies anything externally other than
+        // return a desired transition).
+        class GlobalTransitionState : MinionStateCommon
+        {
+            public override string Name => GlobalTransitionStateName;
+
+            bool wasPrisioner = false;
+
+            public override void Init(IFiniteStateMachine<MinionFSMData> parentFSM, MinionFSMData minFSMData)
+            {
+                base.Init(parentFSM, minFSMData);
+            }
+
+
+            public override void Enter()
+            {
+                base.Enter();
+            }
+
+            // The global state never exits
+            //public override void Exit(bool globalTransition)
+            //{
+            //}
+
+            public override StateTransitionBase<MinionFSMData> Update()
+            {
+
+                if (Mgr.IsGameOver && !ParentFSM.CurrentState.Name.Equals(RestStateName))
+                {
+                    return ParentFSM.CreateStateTransition(RestStateName);
+                }
+                else if (Minion.IsPrisoner && !wasPrisioner)
+                {
+                    // Just switched to prisoner! Uh oh. Gotta head to prison. :-(
+
+                    wasPrisioner = true;
+
+                    if (Shared != null)
+                    {
+                        Shared.ReleaseAllClaimsByMinion(Minion.SpawnIndex);
+                    }
+
+                    return ParentFSM.CreateStateTransition(GoToPrisonStateName);
+                }
+                else if (!Minion.IsPrisoner && wasPrisioner)
+                {
+                    wasPrisioner = false;
+                }
+
+                return null;
+            }
+        }
+
+
+        protected override void ConfigureFSM(FiniteStateMachine<MinionFSMData> fsm)
+        {
+            // Handles global/wildcard transitions. This state is a co-state that
+            // never exits. Triggered transitions only change the current state.
+            // The global state should only handle initiating transitions
+            fsm.SetGlobalTransitionState(new GlobalTransitionState());
+
+            fsm.AddState(new CollectBallState(), true);
+            fsm.AddState(new GoToThrowSpotState());
+            fsm.AddState(new ThrowBallState());
+            fsm.AddState(new DefensiveState());
+            fsm.AddState(new GoToPrisonState());
+            fsm.AddState(new LeavePrisonState());
+            fsm.AddState(new GoHomeState());
+            fsm.AddState(new RescueState());
+            fsm.AddState(new RestState());
+
+            //MinionStateMachine, GameAIStudentWork, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
+            //Debug.Log(this.GetType().AssemblyQualifiedName);
+        }
+
+    }
+}
